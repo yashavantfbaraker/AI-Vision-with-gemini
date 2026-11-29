@@ -1,0 +1,6 @@
+{
+  "name": "AI Vision",
+  "description": "Assistive camera and voice-guided companion for blind and low-vision users.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
