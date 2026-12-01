@@ -56,9 +56,8 @@ export class GeminiLiveCameraSession {
     this.stop();
     this.closed = false;
 
-    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const wsUrl = `${protocol}//${window.location.host}/api/live?lang=${encodeURIComponent(languageName)}`;
-
+    const apiKey = import.meta.env.VITE_GEMINI_API_KEY;
+const wsUrl = `wss://://googleapis.com{apiKey}`;
     const ws = new WebSocket(wsUrl);
     this.ws = ws;
 
@@ -66,7 +65,23 @@ export class GeminiLiveCameraSession {
     this.nextPlayTime = 0;
 
     ws.onopen = async () => {
-      if (this.closed) return;
+      if (this.closed) return;ws.send(
+        JSON.stringify({
+          setup: {
+            model: "models/gemini-2.5-flash-native-audio-preview-09-2025",
+            generationConfig: {
+              responseModalities: ["AUDIO"],
+            },
+            systemInstruction: {
+              parts: [
+                {
+                  text: `You are AI Vision, a helpful real-time assistant. Always respond in ${languageName}.`,
+                },
+              ],
+            },
+          },
+        })
+      );
       try {
         // Start 16kHz microphone capture if permitted
         if (navigator.mediaDevices?.getUserMedia) {
@@ -89,8 +104,8 @@ export class GeminiLiveCameraSession {
           processor.onaudioprocess = (event) => {
             if (this.closed || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
             const channel = event.inputBuffer.getChannelData(0);
-            const audioB64 = float32ToPcm16Base64(channel);
-            this.ws.send(JSON.stringify({ type: "audio", data: audioB64 }));
+            this.ws.send(JSON.stringify({ realtimeInput: { mediaChunks: [{ mimeType: "audio/pcm;rate=16000", data: audioB64 }] } }));
+        
           };
         }
       } catch {
@@ -103,7 +118,7 @@ export class GeminiLiveCameraSession {
           if (this.closed || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
           const frame = captureCompressedFrame(videoElement, 640, 0.55);
           if (frame) {
-            this.ws.send(JSON.stringify({ type: "video", data: frame.base64 }));
+            this.ws.send(JSON.stringify({ realtimeInput: { mediaChunks: [{ mimeType: "audio/pcm;rate=16000", data: audioB64 }] } }));
           }
         };
         sendFrame();
@@ -111,18 +126,22 @@ export class GeminiLiveCameraSession {
       }
     };
 
-    ws.onmessage = (event) => {
-      if (this.closed) return;
-      try {
-        const msg = JSON.parse(event.data as string) as {
-          ready?: boolean;
-          audio?: string;
-          inputTranscript?: string;
-          outputTranscript?: string;
-          interrupted?: boolean;
-          error?: string;
-        };
-
+    ws.onmessage = async (event) => {
+    if (this.closed) return;
+    try {
+      const rawText = event.data instanceof Blob ? await event.data.text() : String(event.data);
+      const raw = JSON.parse(rawText);
+      const parts = raw.serverContent?.modelTurn?.parts || [];
+      const audioPart = parts.find((p: any) => p.inlineData?.data);
+      const textPart = parts.find((p: any) => p.text);
+      const msg = {
+        ready: Boolean(raw.setupComplete),
+        audio: audioPart?.inlineData?.data,
+        inputTranscript: raw.serverContent?.inputTranscription?.text,
+        outputTranscript: raw.serverContent?.outputTranscription?.text || textPart?.text,
+        interrupted: Boolean(raw.serverContent?.interrupted),
+        error: raw.error?.message,
+      };
         if (msg.ready) {
           callbacks.onReady();
         }
@@ -162,7 +181,7 @@ export class GeminiLiveCameraSession {
 
   sendTextPrompt(text: string): void {
     if (this.ws && this.ws.readyState === WebSocket.OPEN && text.trim()) {
-      this.ws.send(JSON.stringify({ type: "text", text: text.trim() }));
+      this.ws.send(JSON.stringify({ clientContent: { turns: [{ role: "user", parts: [{ text: text.trim() }] }], turnComplete: true } }));
     }
   }
 
