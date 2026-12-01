@@ -7,6 +7,7 @@ import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
   return {
+      base: '/AI-Vision-with-gemini/',
     plugins: [
       react(),
       tailwindcss(),
@@ -14,7 +15,7 @@ export default defineConfig(() => {
         registerType: 'autoUpdate',
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
-          id: '/',
+          id: '/AI-Vision-with-gemini/',
           name: 'AI Vision',
           short_name: 'AI Vision',
           description: 'Assistive camera and voice-guided companion for blind and low-vision users.',
@@ -22,8 +23,8 @@ export default defineConfig(() => {
           background_color: '#09090b',
           display: 'standalone',
           orientation: 'portrait',
-          start_url: '/?source=pwa',
-          scope: '/',
+          start_url: '/AI-Vision-with-gemini/',
+          scope: '/AI-Vision-with-gemini/',
           shortcuts: [
             {
               name: 'Describe Surroundings',
