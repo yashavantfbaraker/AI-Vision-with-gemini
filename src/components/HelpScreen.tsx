@@ -132,7 +132,7 @@ export const HelpScreen: React.FC<HelpScreenProps> = ({
             </h2>
           </div>
           <p className="text-base leading-relaxed">
-            Camera frames are compressed on your device and processed in real time. Images and audio recordings are never saved or stored on the server by default.
+            Camera frames are compressed on your device and sent directly from your browser to Google Gemini using the API key saved locally in your browser. There is no backend server, and images or audio recordings are never stored by AI Vision.
           </p>
           <p className={`text-base font-semibold leading-relaxed ${isHC ? "text-yellow-300" : "text-amber-300"}`}>
             Important: AI Vision can make mistakes and does not replace a white cane, guide dog, or human help. Always use primary mobility aids when walking or crossing streets.

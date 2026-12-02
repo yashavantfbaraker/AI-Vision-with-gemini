@@ -18,11 +18,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-      - run: npm install -legacy-peer-deps
+      - run: npm install --legacy-peer-deps
       - run: npm run build
         env:
-          GEMINI_API_KEY: ${{ secrets.VITE_GEMINI_API_KEY }}
-          VITE_GEMINI_API_KEY: ${{ secrets.VITE_GEMINI_API_KEY }}
+          VITE_BASE_PATH: /AI-Vision-with-gemini/
       - uses: actions/upload-pages-artifact@v3
         with:
           path: ./dist

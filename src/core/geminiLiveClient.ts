@@ -1,4 +1,6 @@
+import { GoogleGenAI, Modality, type LiveServerMessage, type Session } from "@google/genai";
 import { captureCompressedFrame } from "./cameraEngine";
+import { buildVisionSystemInstruction, getStoredApiKey } from "./visionClient";
 
 export interface GeminiLiveCallbacks {
   onReady: () => void;
@@ -6,6 +8,30 @@ export interface GeminiLiveCallbacks {
   onOutputTranscript: (text: string) => void;
   onError: (message: string) => void;
   onClose: () => void;
+}
+
+function downsampleFloat32(input: Float32Array, inputRate: number, targetRate: number): Float32Array {
+  if (inputRate <= targetRate || inputRate <= 0) {
+    return input;
+  }
+  const ratio = inputRate / targetRate;
+  const outputLength = Math.max(1, Math.round(input.length / ratio));
+  const result = new Float32Array(outputLength);
+  let offsetResult = 0;
+  let offsetBuffer = 0;
+  while (offsetResult < result.length) {
+    const nextOffsetBuffer = Math.min(input.length, Math.round((offsetResult + 1) * ratio));
+    let sum = 0;
+    let count = 0;
+    for (let i = offsetBuffer; i < nextOffsetBuffer; i++) {
+      sum += input[i] ?? 0;
+      count++;
+    }
+    result[offsetResult] = count > 0 ? sum / count : 0;
+    offsetResult++;
+    offsetBuffer = nextOffsetBuffer;
+  }
+  return result;
 }
 
 function float32ToPcm16Base64(float32: Float32Array): string {
@@ -37,8 +63,24 @@ function base64Pcm24kToFloat32(base64: string): Float32Array {
   return float32;
 }
 
+function extractErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) {
+    return err.message;
+  }
+  if (typeof err === "object" && err !== null) {
+    const record = err as { message?: unknown; error?: { message?: unknown } };
+    if (typeof record.error?.message === "string" && record.error.message) {
+      return record.error.message;
+    }
+    if (typeof record.message === "string" && record.message) {
+      return record.message;
+    }
+  }
+  return fallback;
+}
+
 export class GeminiLiveCameraSession {
-  private ws: WebSocket | null = null;
+  private session: Session | null = null;
   private inputCtx: AudioContext | null = null;
   private outputCtx: AudioContext | null = null;
   private micStream: MediaStream | null = null;
@@ -49,41 +91,127 @@ export class GeminiLiveCameraSession {
   private closed = false;
 
   async start(
-    videoElement: HTMLVideoElement | null,
+    getVideoElement: () => HTMLVideoElement | null,
     languageName: string,
-    callbacks: GeminiLiveCallbacks
+    callbacks: GeminiLiveCallbacks,
+    explicitApiKey?: string
   ): Promise<void> {
     this.stop();
     this.closed = false;
 
-    const apiKey = import.meta.env.VITE_GEMINI_API_KEY;
-const wsUrl = `wss://://googleapis.com{apiKey}`;
-    const ws = new WebSocket(wsUrl);
-    this.ws = ws;
+    const apiKey = (explicitApiKey ?? getStoredApiKey()).trim();
+    if (!apiKey) {
+      callbacks.onError("Please paste your Gemini API key in the box at the top of the screen first.");
+      return;
+    }
 
-    this.outputCtx = new AudioContext({ sampleRate: 24000 });
+    try {
+      this.outputCtx = new AudioContext({ sampleRate: 24000 });
+    } catch {
+      this.outputCtx = new AudioContext();
+    }
     this.nextPlayTime = 0;
+    if (this.outputCtx.state === "suspended") {
+      void this.outputCtx.resume().catch(() => undefined);
+    }
 
-    ws.onopen = async () => {
-      if (this.closed) return;ws.send(
-        JSON.stringify({
-          setup: {
-            model: "models/gemini-2.5-flash-native-audio-preview-09-2025",
-            generationConfig: {
-              responseModalities: ["AUDIO"],
-            },
-            systemInstruction: {
+    const ai = new GoogleGenAI({ apiKey, apiVersion: "v1beta" });
+
+    try {
+      const session = await ai.live.connect({
+        model: "gemini-3.8-live",
+        config: {
+          responseModalities: [Modality.AUDIO],
+          speechConfig: {
+            voiceConfig: { prebuiltVoiceConfig: { voiceName: "Zephyr" } },
+          },
+          inputAudioTranscription: {},
+          outputAudioTranscription: {},
+          systemInstruction: buildVisionSystemInstruction(languageName),
+        },
+        callbacks: {
+          onmessage: (message: LiveServerMessage) => {
+            if (this.closed) return;
+            const content = message.serverContent;
+            if (content?.inputTranscription?.text) {
+              callbacks.onInputTranscript(content.inputTranscription.text);
+            }
+            if (content?.outputTranscription?.text) {
+              callbacks.onOutputTranscript(content.outputTranscription.text);
+            }
+            if (content?.interrupted) {
+              this.clearPlaybackQueue();
+            }
+            for (const part of content?.modelTurn?.parts ?? []) {
+              if (part.inlineData?.data) {
+                this.scheduleAudioPlayback(part.inlineData.data);
+              }
+            }
+          },
+          onerror: (err: unknown) => {
+            if (!this.closed) {
+              callbacks.onError(extractErrorMessage(err, "Lost connection to Gemini Live Camera."));
+            }
+          },
+          onclose: () => {
+            if (!this.closed) {
+              this.stop();
+              callbacks.onClose();
+            }
+          },
+        },
+      });
+
+      if (this.closed) {
+        try {
+          session.close();
+        } catch {
+          // Ignore close errors
+        }
+        return;
+      }
+
+      this.session = session;
+      callbacks.onReady();
+
+      // Send initial camera frame if ready and ask for immediate scene check
+      const sendVideoFrame = (): boolean => {
+        if (this.closed || !this.session) return false;
+        const videoEl = getVideoElement();
+        if (!videoEl) return false;
+        const frame = captureCompressedFrame(videoEl, 640, 0.55);
+        if (!frame) return false;
+        this.session.sendRealtimeInput({
+          video: { data: frame.base64, mimeType: frame.mimeType },
+        });
+        return true;
+      };
+
+      sendVideoFrame();
+      this.videoTimerId = window.setInterval(() => {
+        sendVideoFrame();
+      }, 1000);
+
+      try {
+        session.sendClientContent({
+          turns: [
+            {
+              role: "user",
               parts: [
                 {
-                  text: `You are AI Vision, a helpful real-time assistant. Always respond in ${languageName}.`,
+                  text: "Briefly greet me in one short sentence and tell me what is directly in front of the camera right now.",
                 },
               ],
             },
-          },
-        })
-      );
+          ],
+          turnComplete: true,
+        });
+      } catch {
+        // Ignore initial prompt send error if session closes immediately
+      }
+
+      // Start microphone audio streaming (16kHz PCM)
       try {
-        // Start 16kHz microphone capture if permitted
         if (navigator.mediaDevices?.getUserMedia) {
           this.micStream = await navigator.mediaDevices.getUserMedia({
             audio: {
@@ -94,7 +222,22 @@ const wsUrl = `wss://://googleapis.com{apiKey}`;
             },
             video: false,
           });
-          this.inputCtx = new AudioContext({ sampleRate: 16000 });
+          if (this.closed) {
+            this.micStream.getTracks().forEach((t) => t.stop());
+            this.micStream = null;
+            return;
+          }
+
+          try {
+            this.inputCtx = new AudioContext({ sampleRate: 16000 });
+          } catch {
+            this.inputCtx = new AudioContext();
+          }
+          if (this.inputCtx.state === "suspended") {
+            void this.inputCtx.resume().catch(() => undefined);
+          }
+
+          const nativeSampleRate = this.inputCtx.sampleRate || 16000;
           const source = this.inputCtx.createMediaStreamSource(this.micStream);
           const processor = this.inputCtx.createScriptProcessor(4096, 1, 1);
           this.processor = processor;
@@ -102,93 +245,47 @@ const wsUrl = `wss://://googleapis.com{apiKey}`;
           processor.connect(this.inputCtx.destination);
 
           processor.onaudioprocess = (event) => {
-            if (this.closed || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-            const channel = event.inputBuffer.getChannelData(0);
-            this.ws.send(JSON.stringify({ realtimeInput: { mediaChunks: [{ mimeType: "audio/pcm;rate=16000", data: audioB64 }] } }));
-        
+            if (this.closed || !this.session) return;
+            const rawChannel = event.inputBuffer.getChannelData(0);
+            const pcmChannel =
+              nativeSampleRate === 16000
+                ? rawChannel
+                : downsampleFloat32(rawChannel, nativeSampleRate, 16000);
+            const audioBase64 = float32ToPcm16Base64(pcmChannel);
+            this.session.sendRealtimeInput({
+              audio: { data: audioBase64, mimeType: "audio/pcm;rate=16000" },
+            });
           };
         }
       } catch {
         // Microphone unavailable: live video + typed prompts still work
       }
-
-      // Stream camera frames at 1 FPS (max allowed by Gemini Live API)
-      if (videoElement) {
-        const sendFrame = () => {
-          if (this.closed || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-          const frame = captureCompressedFrame(videoElement, 640, 0.55);
-          if (frame) {
-            this.ws.send(JSON.stringify({ realtimeInput: { mediaChunks: [{ mimeType: "audio/pcm;rate=16000", data: audioB64 }] } }));
-          }
-        };
-        sendFrame();
-        this.videoTimerId = window.setInterval(sendFrame, 1000);
-      }
-    };
-
-    ws.onmessage = async (event) => {
-    if (this.closed) return;
-    try {
-      const rawText = event.data instanceof Blob ? await event.data.text() : String(event.data);
-      const raw = JSON.parse(rawText);
-      const parts = raw.serverContent?.modelTurn?.parts || [];
-      const audioPart = parts.find((p: any) => p.inlineData?.data);
-      const textPart = parts.find((p: any) => p.text);
-      const msg = {
-        ready: Boolean(raw.setupComplete),
-        audio: audioPart?.inlineData?.data,
-        inputTranscript: raw.serverContent?.inputTranscription?.text,
-        outputTranscript: raw.serverContent?.outputTranscription?.text || textPart?.text,
-        interrupted: Boolean(raw.serverContent?.interrupted),
-        error: raw.error?.message,
-      };
-        if (msg.ready) {
-          callbacks.onReady();
-        }
-        if (msg.error) {
-          callbacks.onError(msg.error);
-        }
-        if (msg.inputTranscript) {
-          callbacks.onInputTranscript(msg.inputTranscript);
-        }
-        if (msg.outputTranscript) {
-          callbacks.onOutputTranscript(msg.outputTranscript);
-        }
-        if (msg.interrupted) {
-          this.clearPlaybackQueue();
-        }
-        if (msg.audio) {
-          this.scheduleAudioPlayback(msg.audio);
-        }
-      } catch {
-        // Ignore malformed server payload
-      }
-    };
-
-    ws.onerror = () => {
-      if (!this.closed) {
-        callbacks.onError("Lost connection to Gemini Live Camera.");
-      }
-    };
-
-    ws.onclose = () => {
+    } catch (err: unknown) {
       if (!this.closed) {
         this.stop();
-        callbacks.onClose();
+        callbacks.onError(
+          extractErrorMessage(
+            err,
+            "Could not connect to Gemini Live Camera. Check your Gemini API key and internet connection."
+          )
+        );
       }
-    };
+    }
   }
 
   sendTextPrompt(text: string): void {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN && text.trim()) {
-      this.ws.send(JSON.stringify({ clientContent: { turns: [{ role: "user", parts: [{ text: text.trim() }] }], turnComplete: true } }));
+    if (this.session && !this.closed && text.trim()) {
+      this.session.sendClientContent({
+        turns: [{ role: "user", parts: [{ text: text.trim() }] }],
+        turnComplete: true,
+      });
     }
   }
 
   private scheduleAudioPlayback(base64Pcm: string): void {
     if (!this.outputCtx) return;
     if (this.outputCtx.state === "suspended") {
-      void this.outputCtx.resume();
+      void this.outputCtx.resume().catch(() => undefined);
     }
     const float32 = base64Pcm24kToFloat32(base64Pcm);
     const buffer = this.outputCtx.createBuffer(1, float32.length, 24000);
@@ -249,13 +346,13 @@ const wsUrl = `wss://://googleapis.com{apiKey}`;
       this.outputCtx.close().catch(() => undefined);
       this.outputCtx = null;
     }
-    if (this.ws) {
+    if (this.session) {
       try {
-        this.ws.close();
+        this.session.close();
       } catch {
-        // Ignore ws close errors
+        // Ignore session close errors
       }
-      this.ws = null;
+      this.session = null;
     }
   }
 }

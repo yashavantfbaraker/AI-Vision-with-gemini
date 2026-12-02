@@ -6,8 +6,12 @@ import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
+  const basePath =
+    process.env.VITE_BASE_PATH ||
+    (process.env.GITHUB_ACTIONS ? '/AI-Vision-with-gemini/' : '/');
+
   return {
-      base: '/AI-Vision-with-gemini/',
+    base: basePath,
     plugins: [
       react(),
       tailwindcss(),
@@ -15,7 +19,7 @@ export default defineConfig(() => {
         registerType: 'autoUpdate',
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
-          id: '/AI-Vision-with-gemini/',
+          id: basePath,
           name: 'AI Vision',
           short_name: 'AI Vision',
           description: 'Assistive camera and voice-guided companion for blind and low-vision users.',
@@ -23,39 +27,39 @@ export default defineConfig(() => {
           background_color: '#09090b',
           display: 'standalone',
           orientation: 'portrait',
-          start_url: '/AI-Vision-with-gemini/',
-          scope: '/AI-Vision-with-gemini/',
+          start_url: basePath,
+          scope: basePath,
           shortcuts: [
             {
               name: 'Describe Surroundings',
               short_name: 'Describe',
               description: 'Open camera and describe what is in front of you',
-              url: '/?action=describe',
-              icons: [{ src: '/pwa-192x192.png', sizes: '192x192' }]
+              url: `${basePath}?action=describe`,
+              icons: [{ src: `${basePath}pwa-192x192.png`, sizes: '192x192' }]
             },
             {
               name: 'Read Text',
               short_name: 'Read Text',
               description: 'Open camera and read signs, labels, or documents aloud',
-              url: '/?action=read',
-              icons: [{ src: '/pwa-192x192.png', sizes: '192x192' }]
+              url: `${basePath}?action=read`,
+              icons: [{ src: `${basePath}pwa-192x192.png`, sizes: '192x192' }]
             }
           ],
           icons: [
             {
-              src: '/pwa-192x192.png',
+              src: `${basePath}pwa-192x192.png`,
               sizes: '192x192',
               type: 'image/png',
               purpose: 'any'
             },
             {
-              src: '/pwa-512x512.png',
+              src: `${basePath}pwa-512x512.png`,
               sizes: '512x512',
               type: 'image/png',
               purpose: 'any'
             },
             {
-              src: '/pwa-maskable-512x512.png',
+              src: `${basePath}pwa-maskable-512x512.png`,
               sizes: '512x512',
               type: 'image/png',
               purpose: 'maskable'
@@ -64,7 +68,7 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
-          navigateFallback: '/index.html',
+          navigateFallback: `${basePath}index.html`,
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
