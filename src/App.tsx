@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Camera,
+  Eye,
+  EyeOff,
   HelpCircle,
   Home,
+  KeyRound,
   Settings as SettingsIcon,
   WifiOff,
 } from "lucide-react";
@@ -35,7 +38,13 @@ import {
   stopSpeaking,
   VoiceListener,
 } from "./core/speechEngine";
-import { analyzeFrame, getLastTextResult } from "./core/visionClient";
+import {
+  analyzeFrame,
+  clearStoredApiKey,
+  getLastTextResult,
+  getStoredApiKey,
+  saveStoredApiKey,
+} from "./core/visionClient";
 import { HelpScreen } from "./components/HelpScreen";
 import { HomeScreen } from "./components/HomeScreen";
 import { LiveCameraScreen } from "./components/LiveCameraScreen";
@@ -91,6 +100,8 @@ export default function App() {
   );
   const [lastResult, setLastResult] = useState<VisionAnalysisResult | null>(() => getLastTextResult());
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
+  const [apiKey, setApiKey] = useState<string>(() => getStoredApiKey());
+  const [showApiKey, setShowApiKey] = useState(false);
 
   const isOnline = useOnlineStatus();
   const isHC = settings.theme === "high-contrast";
@@ -104,6 +115,7 @@ export default function App() {
   const stoppedSpeechOnHoldRef = useRef(false);
   const holdStartedListeningRef = useRef(false);
   const hasGreetedRef = useRef(false);
+  const apiKeyInputRef = useRef<HTMLInputElement | null>(null);
 
   // Persist settings and apply font scaling
   const updateSettings = useCallback((patch: Partial<AppSettings>) => {
@@ -276,6 +288,7 @@ export default function App() {
 
       try {
         const result = await analyzeFrame({
+          apiKey,
           imageBase64: frame.base64,
           mimeType: frame.mimeType,
           mode: activeMode,
@@ -306,6 +319,7 @@ export default function App() {
       }
     },
     [
+      apiKey,
       mode,
       startCamera,
       settings.soundEffectsEnabled,
@@ -337,6 +351,14 @@ export default function App() {
   ]);
 
   const startGeminiLiveSession = useCallback(async () => {
+    if (!apiKey.trim()) {
+      const msg = "Please paste your Gemini API key in the box at the top of the screen first.";
+      playErrorSound(settings.soundEffectsEnabled);
+      speak(msg);
+      apiKeyInputRef.current?.focus();
+      return;
+    }
+
     setScreen("camera");
     setAutoScanEnabled(false);
     stopSpeaking();
@@ -378,9 +400,11 @@ export default function App() {
           setGeminiLiveConnecting(false);
           setGeminiLiveActive(false);
         },
-      }
+      },
+      apiKey
     );
   }, [
+    apiKey,
     startCamera,
     currentLang.promptLanguage,
     settings.soundEffectsEnabled,
@@ -405,6 +429,7 @@ export default function App() {
       try {
         const frame = await compressImageFile(file);
         const result = await analyzeFrame({
+          apiKey,
           imageBase64: frame.base64,
           mimeType: frame.mimeType,
           mode,
@@ -429,6 +454,7 @@ export default function App() {
       }
     },
     [
+      apiKey,
       mode,
       currentLang.promptLanguage,
       settings.detailLevel,
@@ -852,6 +878,100 @@ export default function App() {
 
       {/* Main Content Container */}
       <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 pt-5 pb-24 md:pb-12 space-y-6">
+        {/* Top Gemini API Key Connection Bar (Saved in localStorage) */}
+        <section
+          aria-label="Gemini API key connection"
+          data-no-gesture="true"
+          className={`rounded-2xl p-3 sm:p-4 border flex flex-col sm:flex-row sm:items-center gap-3 ${
+            isHC
+              ? "bg-black border-2 border-yellow-400 text-white"
+              : "bg-zinc-900 border-zinc-800 text-zinc-100"
+          }`}
+        >
+          <label
+            htmlFor="gemini-api-key-input"
+            className="flex items-center gap-2 text-sm font-bold whitespace-nowrap shrink-0"
+          >
+            <KeyRound
+              className={`w-5 h-5 shrink-0 ${isHC ? "text-yellow-400" : "text-amber-400"}`}
+              aria-hidden="true"
+            />
+            <span>Gemini API Key</span>
+          </label>
+
+          <div className="flex-1 flex items-center gap-2 min-w-0">
+            <input
+              ref={apiKeyInputRef}
+              id="gemini-api-key-input"
+              type={showApiKey ? "text" : "password"}
+              value={apiKey}
+              autoComplete="off"
+              spellCheck={false}
+              onChange={(e) => {
+                const saved = saveStoredApiKey(e.target.value);
+                setApiKey(saved);
+              }}
+              placeholder="Paste your Gemini API key to connect"
+              className={`flex-1 min-w-0 min-h-[48px] px-3.5 py-2 rounded-xl text-sm sm:text-base font-mono border ${
+                isHC
+                  ? "bg-black text-yellow-300 border-yellow-400 placeholder:text-yellow-200/60"
+                  : "bg-zinc-950 text-zinc-100 border-zinc-700 placeholder:text-zinc-500"
+              }`}
+            />
+
+            <button
+              type="button"
+              onClick={() => setShowApiKey((v) => !v)}
+              aria-label={showApiKey ? "Hide API key" : "Show API key"}
+              className={`min-h-[48px] min-w-[48px] px-3 rounded-xl border flex items-center justify-center shrink-0 ${
+                isHC
+                  ? "bg-black text-yellow-400 border-yellow-400"
+                  : "bg-zinc-950 text-zinc-300 border-zinc-700 hover:bg-zinc-800"
+              }`}
+            >
+              {showApiKey ? (
+                <EyeOff className="w-5 h-5" aria-hidden="true" />
+              ) : (
+                <Eye className="w-5 h-5" aria-hidden="true" />
+              )}
+            </button>
+
+            {apiKey && (
+              <button
+                type="button"
+                onClick={() => {
+                  clearStoredApiKey();
+                  setApiKey("");
+                  if (geminiLiveActive) {
+                    stopGeminiLiveSession();
+                  }
+                  speak("API key cleared.");
+                }}
+                className={`min-h-[48px] px-4 rounded-xl text-sm font-bold border whitespace-nowrap shrink-0 ${
+                  isHC
+                    ? "bg-black text-yellow-400 border-yellow-400"
+                    : "bg-zinc-950 text-zinc-200 border-zinc-700 hover:bg-zinc-800"
+                }`}
+              >
+                Clear
+              </button>
+            )}
+          </div>
+
+          <span
+            className={`text-xs font-semibold whitespace-nowrap shrink-0 ${
+              apiKey
+                ? isHC
+                  ? "text-yellow-400"
+                  : "text-emerald-400"
+                : isHC
+                ? "text-yellow-200"
+                : "text-zinc-400"
+            }`}
+          >
+            {apiKey ? "Saved in browser" : "Key required"}
+          </span>
+        </section>
 
         {!settings.privacyAccepted && screen === "home" && (
           <PrivacyOnboarding

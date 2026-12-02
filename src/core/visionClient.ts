@@ -1,6 +1,51 @@
+import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import type { VisionAnalysisResult, VisionMode } from "../types/vision";
 
 const LAST_RESULT_STORAGE_KEY = "aivision_last_text_result";
+const API_KEY_STORAGE_KEY = "aivision_gemini_api_key";
+
+export function getStoredApiKey(): string {
+  try {
+    return (localStorage.getItem(API_KEY_STORAGE_KEY) ?? "").trim();
+  } catch {
+    return "";
+  }
+}
+
+export function saveStoredApiKey(apiKey: string): string {
+  const cleaned = apiKey.trim();
+  try {
+    if (cleaned) {
+      localStorage.setItem(API_KEY_STORAGE_KEY, cleaned);
+    } else {
+      localStorage.removeItem(API_KEY_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return cleaned;
+}
+
+export function clearStoredApiKey(): void {
+  try {
+    localStorage.removeItem(API_KEY_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function buildVisionSystemInstruction(language: string): string {
+  return [
+    "You are AI Vision, a calm, trustworthy assistive guide for a blind or low-vision person.",
+    `Respond exclusively in ${language}.`,
+    "Speak directly to the user in clear, natural, everyday spoken sentences.",
+    "Always describe positions relative to the camera: 'directly ahead', 'on your left', 'slightly right', and estimate approximate step distances (e.g., 'about 2 steps away', 'within arm's reach') when visible.",
+    "Prioritize immediate safety hazards first: stairs (up or down), drop-offs, moving or parked vehicles, bicycles, wet floors, open holes, fire, smoke, sharp obstacles, or oncoming people.",
+    "If text is blurry or cut off, say so honestly instead of guessing.",
+    "Never pretend to be certain when the image is dark, blurry, or obscured.",
+    "Do not output markdown, bullet symbols, or emojis because your reply is spoken aloud.",
+  ].join(" ");
+}
 
 export function saveLastTextResult(result: VisionAnalysisResult): void {
   // Privacy rule: Never store images or audio. Only cache the last plain text result
@@ -23,6 +68,7 @@ export function getLastTextResult(): VisionAnalysisResult | null {
 }
 
 export async function analyzeFrame(params: {
+  apiKey?: string;
   imageBase64: string;
   mimeType: string;
   mode: VisionMode;
@@ -45,25 +91,99 @@ export async function analyzeFrame(params: {
     };
   }
 
-  const response = await fetch("/api/vision/analyze", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(params),
-  });
-
-  const data = (await response.json()) as Partial<VisionAnalysisResult> & { error?: string };
-  if (!response.ok) {
-    throw new Error(data.error || "Could not analyze camera frame.");
+  const key = (params.apiKey ?? getStoredApiKey()).trim();
+  if (!key) {
+    throw new Error("Please paste your Gemini API key in the box at the top of the screen first.");
   }
 
+  const ai = new GoogleGenAI({ apiKey: key });
+
+  const systemInstruction =
+    buildVisionSystemInstruction(params.language) +
+    " If any hazard is present, set hasHazard to true and write a short, urgent, clear warning in hazardWarning.";
+
+  let userPrompt = "";
+  if (params.mode === "read") {
+    userPrompt =
+      "Read all visible text in this image aloud clearly and in logical reading order (signs, boards, labels, medicine strips, currency notes, menus, bus numbers, or documents). If it is a medicine strip or bill, highlight key numbers, expiry dates, or amounts clearly. If there is no readable text, say 'No readable text is visible right now.'";
+  } else if (params.mode === "ask") {
+    userPrompt = params.question
+      ? `The user asks: "${params.question}". Answer this question directly and concisely based on what is visible in the camera frame. Mention any immediate safety hazard if relevant.`
+      : "Answer what the user is showing you clearly and concisely.";
+  } else {
+    userPrompt =
+      params.detailLevel === "detailed"
+        ? "Describe the surroundings in front of the user clearly in 2 to 4 short sentences: people, doors, stairs, vehicles, furniture, signs, and their left/center/right position and approximate steps away."
+        : "Give a short, clear description (1 to 2 sentences) of what is directly in front of the user: key people, obstacles, doors, stairs, vehicles, and their position and approximate step distance.";
+  }
+
+  const response = await ai.models.generateContent({
+    model: "gemini-4-hydrogen",
+    contents: {
+      parts: [
+        {
+          inlineData: {
+            mimeType: params.mimeType,
+            data: params.imageBase64,
+          },
+        },
+        {
+          text: userPrompt,
+        },
+      ],
+    },
+    config: {
+      systemInstruction,
+      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          spokenText: {
+            type: Type.STRING,
+            description: "Natural spoken description or answer in the requested language, free of markdown.",
+          },
+          hasHazard: {
+            type: Type.BOOLEAN,
+            description: "True if stairs, vehicles, wet floor, fire, holes, drop-offs, or collision hazards are detected.",
+          },
+          hazardWarning: {
+            type: Type.STRING,
+            description: "Short urgent hazard alert if hasHazard is true, otherwise empty string.",
+          },
+          detectedItems: {
+            type: Type.ARRAY,
+            description: "Key detected items or text snippets with spatial position.",
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                label: { type: Type.STRING },
+                position: { type: Type.STRING, description: "left, center, right, ahead, floor, etc." },
+                distance: { type: Type.STRING, description: "e.g., 2 steps away, arm's reach, far" },
+              },
+              required: ["label", "position", "distance"],
+            },
+          },
+        },
+        required: ["spokenText", "hasHazard", "hazardWarning", "detectedItems"],
+      },
+    },
+  });
+
+  const rawText = (response.text ?? "{}").trim();
+  const parsed = JSON.parse(rawText) as {
+    spokenText?: string;
+    hasHazard?: boolean;
+    hazardWarning?: string;
+    detectedItems?: Array<{ label: string; position: string; distance: string }>;
+  };
+
   const result: VisionAnalysisResult = {
-    spokenText:
-      data.spokenText ||
-      "I could not see clearly. Please hold the camera steady and try again.",
-    hasHazard: Boolean(data.hasHazard),
-    hazardWarning: data.hazardWarning || "",
-    detectedItems: Array.isArray(data.detectedItems) ? data.detectedItems : [],
-    timestamp: data.timestamp || Date.now(),
+    spokenText: parsed.spokenText || "I could not see clearly. Please hold the camera steady and try again.",
+    hasHazard: Boolean(parsed.hasHazard),
+    hazardWarning: parsed.hazardWarning || "",
+    detectedItems: Array.isArray(parsed.detectedItems) ? parsed.detectedItems : [],
+    timestamp: Date.now(),
     mode: params.mode,
   };
 
