@@ -1,48 +1,37 @@
 import "dotenv/config";
-import express from "express";
-import type { Request, Response } from "express";
-import fs from "fs";
-import http from "http";
-import path from "path";
-import { fileURLToPath } from "url";
-import { GoogleGenAI, Modality, ThinkingLevel, Type } from "@google/genai";
-import type { LiveServerMessage } from "@google/genai";
+import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import express, { type Request, type Response } from "express";
 import { WebSocketServer, WebSocket } from "ws";
+import { createServer as createViteServer } from "vite";
+import {
+  GoogleGenAI,
+  Modality,
+  ThinkingLevel,
+  Type,
+  type LiveServerMessage,
+  type Session,
+} from "@google/genai";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-
 const PORT = Number(process.env.PORT) || 3000;
-const ALLOWED_MIME_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
-const MAX_BASE64_LENGTH = 6 * 1024 * 1024; // ~4.5MB binary image
 
-function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
-    return null;
+function getAiClient(apiVersion?: "v1beta"): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error("GEMINI_API_KEY is not configured. Add it in Settings > Secrets.");
   }
   return new GoogleGenAI({
     apiKey,
+    ...(apiVersion ? { apiVersion } : {}),
     httpOptions: {
       headers: {
         "User-Agent": "aistudio-build",
       },
     },
   });
-}
-
-interface AnalyzeRequestBody {
-  imageBase64?: unknown;
-  mimeType?: unknown;
-  mode?: unknown;
-  question?: unknown;
-  language?: unknown;
-  detailLevel?: unknown;
-}
-
-function sanitizeTextInput(value: unknown, maxLen: number): string {
-  if (typeof value !== "string") return "";
-  return value.trim().slice(0, maxLen);
 }
 
 function buildVisionSystemInstruction(language: string): string {
@@ -58,47 +47,56 @@ function buildVisionSystemInstruction(language: string): string {
   ].join(" ");
 }
 
-async function startServer() {
+function extractErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) {
+    return err.message;
+  }
+  if (typeof err === "object" && err !== null) {
+    const record = err as { message?: unknown; error?: { message?: unknown } };
+    if (typeof record.error?.message === "string" && record.error.message) {
+      return record.error.message;
+    }
+    if (typeof record.message === "string" && record.message) {
+      return record.message;
+    }
+  }
+  return fallback;
+}
+
+async function startServer(): Promise<void> {
   const app = express();
-  app.use(express.json({ limit: "8mb" }));
+  app.use(express.json({ limit: "10mb" }));
 
   app.get("/api/health", (_req: Request, res: Response) => {
     res.json({
       ok: true,
-      hasApiKey: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== "MY_GEMINI_API_KEY"),
-      liveCameraSupported: true,
+      hasKey: Boolean(process.env.GEMINI_API_KEY?.trim()),
     });
   });
 
   app.post("/api/vision/analyze", async (req: Request, res: Response) => {
     try {
-      const body = (req.body ?? {}) as AnalyzeRequestBody;
-      const rawImage = typeof body.imageBase64 === "string" ? body.imageBase64 : "";
-      const mimeType = typeof body.mimeType === "string" ? body.mimeType : "image/jpeg";
-      const mode = body.mode === "read" || body.mode === "ask" ? body.mode : "describe";
-      const question = sanitizeTextInput(body.question, 500);
-      const language = sanitizeTextInput(body.language, 60) || "English";
+      const body = req.body as {
+        imageBase64?: string;
+        mimeType?: string;
+        mode?: "describe" | "read" | "ask";
+        question?: string;
+        language?: string;
+        detailLevel?: "concise" | "detailed";
+      };
+
+      const imageBase64 = body.imageBase64?.trim();
+      const mimeType = body.mimeType?.trim() || "image/jpeg";
+      const mode = body.mode || "describe";
+      const language = body.language?.trim() || "English";
       const detailLevel = body.detailLevel === "detailed" ? "detailed" : "concise";
 
-      if (!ALLOWED_MIME_TYPES.has(mimeType)) {
-        res.status(400).json({ error: "Unsupported image format. Please use JPEG, PNG, or WebP." });
+      if (!imageBase64) {
+        res.status(400).json({ error: "Missing camera image data." });
         return;
       }
 
-      const base64Data = rawImage.includes(",") ? rawImage.split(",")[1] ?? "" : rawImage;
-      if (!base64Data || base64Data.length > MAX_BASE64_LENGTH) {
-        res.status(400).json({ error: "Camera frame is missing or exceeds maximum size." });
-        return;
-      }
-
-      const ai = getGeminiClient();
-      if (!ai) {
-        res.status(503).json({
-          error: "AI service key is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets.",
-        });
-        return;
-      }
-
+      const ai = getAiClient();
       const systemInstruction =
         buildVisionSystemInstruction(language) +
         " If any hazard is present, set hasHazard to true and write a short, urgent, clear warning in hazardWarning.";
@@ -108,8 +106,8 @@ async function startServer() {
         userPrompt =
           "Read all visible text in this image aloud clearly and in logical reading order (signs, boards, labels, medicine strips, currency notes, menus, bus numbers, or documents). If it is a medicine strip or bill, highlight key numbers, expiry dates, or amounts clearly. If there is no readable text, say 'No readable text is visible right now.'";
       } else if (mode === "ask") {
-        userPrompt = question
-          ? `The user asks: "${question}". Answer this question directly and concisely based on what is visible in the camera frame. Mention any immediate safety hazard if relevant.`
+        userPrompt = body.question
+          ? `The user asks: "${body.question}". Answer this question directly and concisely based on what is visible in the camera frame. Mention any immediate safety hazard if relevant.`
           : "Answer what the user is showing you clearly and concisely.";
       } else {
         userPrompt =
@@ -125,7 +123,7 @@ async function startServer() {
             {
               inlineData: {
                 mimeType,
-                data: base64Data,
+                data: imageBase64,
               },
             },
             {
@@ -142,15 +140,18 @@ async function startServer() {
             properties: {
               spokenText: {
                 type: Type.STRING,
-                description: "Natural spoken description or answer in the requested language, free of markdown.",
+                description:
+                  "Natural spoken description or answer in the requested language, free of markdown.",
               },
               hasHazard: {
                 type: Type.BOOLEAN,
-                description: "True if stairs, vehicles, wet floor, fire, holes, drop-offs, or collision hazards are detected.",
+                description:
+                  "True if stairs, vehicles, wet floor, fire, holes, drop-offs, or collision hazards are detected.",
               },
               hazardWarning: {
                 type: Type.STRING,
-                description: "Short urgent hazard alert if hasHazard is true, otherwise empty string.",
+                description:
+                  "Short urgent hazard alert if hasHazard is true, otherwise empty string.",
               },
               detectedItems: {
                 type: Type.ARRAY,
@@ -159,8 +160,14 @@ async function startServer() {
                   type: Type.OBJECT,
                   properties: {
                     label: { type: Type.STRING },
-                    position: { type: Type.STRING, description: "left, center, right, ahead, floor, etc." },
-                    distance: { type: Type.STRING, description: "e.g., 2 steps away, arm's reach, far" },
+                    position: {
+                      type: Type.STRING,
+                      description: "left, center, right, ahead, floor, etc.",
+                    },
+                    distance: {
+                      type: Type.STRING,
+                      description: "e.g., 2 steps away, arm's reach, far",
+                    },
                   },
                   required: ["label", "position", "distance"],
                 },
@@ -180,156 +187,195 @@ async function startServer() {
       };
 
       res.json({
-        spokenText: parsed.spokenText || "I could not see clearly. Please hold the camera steady and try again.",
+        spokenText:
+          parsed.spokenText ||
+          "I could not see clearly. Please hold the camera steady and try again.",
         hasHazard: Boolean(parsed.hasHazard),
         hazardWarning: parsed.hazardWarning || "",
         detectedItems: Array.isArray(parsed.detectedItems) ? parsed.detectedItems : [],
         timestamp: Date.now(),
+        mode,
       });
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : "Failed to analyze camera frame.";
-      console.error("Vision analyze error:", message);
+      const message = extractErrorMessage(err, "Failed to analyze camera frame.");
       res.status(500).json({ error: message });
     }
   });
 
   if (process.env.NODE_ENV !== "production") {
-    const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: "spa",
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(__dirname, "dist");
-    if (fs.existsSync(distPath)) {
-      app.use(express.static(distPath));
-      app.get("*", (_req: Request, res: Response) => {
-        res.sendFile(path.join(distPath, "index.html"));
-      });
-    }
+    const distDir = path.resolve(__dirname, "dist");
+    app.use(express.static(distDir));
+    app.get("*", (_req: Request, res: Response) => {
+      res.sendFile(path.join(distDir, "index.html"));
+    });
   }
 
-  const httpServer = http.createServer(app);
-  const wss = new WebSocketServer({ server: httpServer, path: "/api/live" });
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({ noServer: true });
 
-  wss.on("connection", async (clientWs: WebSocket, req: http.IncomingMessage) => {
-    const ai = getGeminiClient();
-    if (!ai) {
-      clientWs.send(
-        JSON.stringify({
-          error: "GEMINI_API_KEY is not configured on the server. Add it in Settings > Secrets.",
+  server.on("upgrade", (request, socket, head) => {
+    const reqUrl = new URL(request.url ?? "/", `http://${request.headers.host || "localhost"}`);
+    if (reqUrl.pathname === "/api/live") {
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        wss.emit("connection", ws, request);
+      });
+    }
+  });
+
+  wss.on("connection", (clientWs: WebSocket, request: http.IncomingMessage) => {
+    const reqUrl = new URL(request.url ?? "/", `http://${request.headers.host || "localhost"}`);
+    const language = reqUrl.searchParams.get("lang")?.trim() || "English";
+
+    let closed = false;
+    let activeSession: Session | null = null;
+
+    const safeSend = (payload: Record<string, unknown>) => {
+      if (!closed && clientWs.readyState === WebSocket.OPEN) {
+        clientWs.send(JSON.stringify(payload));
+      }
+    };
+
+    let sessionPromise: Promise<Session | null>;
+    try {
+      const ai = getAiClient("v1beta");
+      sessionPromise = ai.live
+        .connect({
+          model: "gemini-3.8-live",
+          config: {
+            responseModalities: [Modality.AUDIO],
+            speechConfig: {
+              voiceConfig: { prebuiltVoiceConfig: { voiceName: "Zephyr" } },
+            },
+            inputAudioTranscription: {},
+            outputAudioTranscription: {},
+            systemInstruction: buildVisionSystemInstruction(language),
+          },
+          callbacks: {
+            onmessage: (message: LiveServerMessage) => {
+              if (closed) return;
+              const content = message.serverContent;
+              if (content?.inputTranscription?.text) {
+                safeSend({ inputTranscript: content.inputTranscription.text });
+              }
+              if (content?.outputTranscription?.text) {
+                safeSend({ outputTranscript: content.outputTranscription.text });
+              }
+              if (content?.interrupted) {
+                safeSend({ interrupted: true });
+              }
+              for (const part of content?.modelTurn?.parts ?? []) {
+                if (part.inlineData?.data) {
+                  safeSend({ audio: part.inlineData.data });
+                }
+              }
+            },
+            onerror: (err: unknown) => {
+              safeSend({
+                error: extractErrorMessage(err, "Gemini Live session error."),
+              });
+            },
+            onclose: () => {
+              if (!closed && clientWs.readyState === WebSocket.OPEN) {
+                clientWs.close();
+              }
+            },
+          },
         })
-      );
+        .then((session) => {
+          if (closed) {
+            try {
+              session.close();
+            } catch {
+              // Ignore close errors
+            }
+            return null;
+          }
+          activeSession = session;
+          safeSend({ ready: true });
+          return session;
+        })
+        .catch((err: unknown) => {
+          safeSend({
+            error: extractErrorMessage(err, "Could not start Gemini Live Camera."),
+          });
+          if (!closed && clientWs.readyState === WebSocket.OPEN) {
+            clientWs.close();
+          }
+          return null;
+        });
+    } catch (err: unknown) {
+      safeSend({
+        error: extractErrorMessage(err, "GEMINI_API_KEY is not configured."),
+      });
       clientWs.close();
       return;
     }
 
-    const reqUrl = new URL(req.url || "/api/live", `http://${req.headers.host || "localhost"}`);
-    const language = sanitizeTextInput(reqUrl.searchParams.get("lang"), 60) || "English";
-
-    let session: Awaited<ReturnType<typeof ai.live.connect>> | null = null;
-    let isClosed = false;
-
-    try {
-      session = await ai.live.connect({
-        model: "gemini-3.8-live",
-        config: {
-          responseModalities: [Modality.AUDIO],
-          speechConfig: {
-            voiceConfig: { prebuiltVoiceConfig: { voiceName: "Zephyr" } },
-          },
-          inputAudioTranscription: {},
-          outputAudioTranscription: {},
-          systemInstruction:
-            buildVisionSystemInstruction(language) +
-            " You are connected to a live real-time camera stream and microphone. Answer user questions naturally as they point the camera, proactively warn about stairs, vehicles, or obstacles when you see them, and remember you do not replace a white cane, guide dog, or human help.",
-        },
-        callbacks: {
-          onopen: () => {
-            if (!isClosed && clientWs.readyState === WebSocket.OPEN) {
-              clientWs.send(JSON.stringify({ ready: true }));
-            }
-          },
-          onmessage: (message: LiveServerMessage) => {
-            if (isClosed || clientWs.readyState !== WebSocket.OPEN) return;
-            const content = message.serverContent;
-            if (content?.inputTranscription?.text) {
-              clientWs.send(JSON.stringify({ inputTranscript: content.inputTranscription.text }));
-            }
-            if (content?.outputTranscription?.text) {
-              clientWs.send(JSON.stringify({ outputTranscript: content.outputTranscription.text }));
-            }
-            if (content?.interrupted) {
-              clientWs.send(JSON.stringify({ interrupted: true }));
-            }
-            for (const part of content?.modelTurn?.parts ?? []) {
-              if (part.inlineData?.data) {
-                clientWs.send(JSON.stringify({ audio: part.inlineData.data }));
-              }
-            }
-          },
-          onerror: (err: unknown) => {
-            if (!isClosed && clientWs.readyState === WebSocket.OPEN) {
-              const msg = err instanceof Error ? err.message : "Live camera session error.";
-              clientWs.send(JSON.stringify({ error: msg }));
-            }
-          },
-          onclose: () => {
-            if (!isClosed && clientWs.readyState === WebSocket.OPEN) {
-              clientWs.close();
-            }
-          },
-        },
-      });
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : "Could not connect to Gemini Live Camera.";
-      if (clientWs.readyState === WebSocket.OPEN) {
-        clientWs.send(JSON.stringify({ error: msg }));
-        clientWs.close();
-      }
-      return;
-    }
-
-    clientWs.on("message", (raw: Buffer) => {
-      if (isClosed || !session) return;
+    clientWs.on("message", async (rawData) => {
+      if (closed) return;
       try {
-        const msg = JSON.parse(raw.toString()) as {
-          type?: string;
-          data?: string;
+        const msg = JSON.parse(rawData.toString()) as {
+          audio?: string;
+          video?: string;
+          mimeType?: string;
           text?: string;
         };
-        if (msg.type === "audio" && typeof msg.data === "string" && msg.data.length > 0) {
+        const session = activeSession ?? (await sessionPromise);
+        if (!session || closed) return;
+
+        if (msg.audio) {
           session.sendRealtimeInput({
-            audio: { data: msg.data, mimeType: "audio/pcm;rate=16000" },
+            audio: { data: msg.audio, mimeType: "audio/pcm;rate=16000" },
           });
-        } else if (msg.type === "video" && typeof msg.data === "string" && msg.data.length > 0) {
+        }
+        if (msg.video) {
           session.sendRealtimeInput({
-            video: { data: msg.data, mimeType: "image/jpeg" },
+            video: { data: msg.video, mimeType: msg.mimeType || "image/jpeg" },
           });
-        } else if (msg.type === "text" && typeof msg.text === "string" && msg.text.trim()) {
-          session.sendRealtimeInput({
-            text: msg.text.trim().slice(0, 500),
+        }
+        if (msg.text && msg.text.trim()) {
+          session.sendClientContent({
+            turns: [{ role: "user", parts: [{ text: msg.text.trim() }] }],
+            turnComplete: true,
           });
         }
       } catch {
-        // Ignore malformed websocket frames
+        // Ignore malformed client message
       }
     });
 
     clientWs.on("close", () => {
-      isClosed = true;
-      try {
-        session?.close();
-      } catch {
-        // Ignore close errors
+      closed = true;
+      if (activeSession) {
+        try {
+          activeSession.close();
+        } catch {
+          // Ignore close errors
+        }
+        activeSession = null;
+      } else {
+        void sessionPromise.then((session) => {
+          if (session) {
+            try {
+              session.close();
+            } catch {
+              // Ignore close errors
+            }
+          }
+        });
       }
     });
   });
 
-  httpServer.listen(PORT, "0.0.0.0", () => {
+  server.listen(PORT, "0.0.0.0", () => {
     console.log(`AI Vision server running on http://0.0.0.0:${PORT}`);
   });
 }
 
-startServer();
+void startServer();
