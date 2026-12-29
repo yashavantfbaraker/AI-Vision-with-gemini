@@ -1,6 +1,4 @@
-import { GoogleGenAI, Modality, type LiveServerMessage, type Session } from "@google/genai";
 import { captureCompressedFrame } from "./cameraEngine";
-import { buildVisionSystemInstruction, getStoredApiKey } from "./visionClient";
 
 export interface GeminiLiveCallbacks {
   onReady: () => void;
@@ -63,24 +61,15 @@ function base64Pcm24kToFloat32(base64: string): Float32Array {
   return float32;
 }
 
-function extractErrorMessage(err: unknown, fallback: string): string {
-  if (err instanceof Error && err.message) {
-    return err.message;
-  }
-  if (typeof err === "object" && err !== null) {
-    const record = err as { message?: unknown; error?: { message?: unknown } };
-    if (typeof record.error?.message === "string" && record.error.message) {
-      return record.error.message;
-    }
-    if (typeof record.message === "string" && record.message) {
-      return record.message;
-    }
-  }
-  return fallback;
+interface LiveServerPayload {
+  type?: string;
+  data?: string;
+  text?: string;
+  message?: string;
 }
 
 export class GeminiLiveCameraSession {
-  private session: Session | null = null;
+  private ws: WebSocket | null = null;
   private inputCtx: AudioContext | null = null;
   private outputCtx: AudioContext | null = null;
   private micStream: MediaStream | null = null;
@@ -89,21 +78,16 @@ export class GeminiLiveCameraSession {
   private nextPlayTime = 0;
   private activeSources: Set<AudioBufferSourceNode> = new Set();
   private closed = false;
+  private ready = false;
 
   async start(
     getVideoElement: () => HTMLVideoElement | null,
     languageName: string,
-    callbacks: GeminiLiveCallbacks,
-    explicitApiKey?: string
+    callbacks: GeminiLiveCallbacks
   ): Promise<void> {
     this.stop();
     this.closed = false;
-
-    const apiKey = (explicitApiKey ?? getStoredApiKey()).trim();
-    if (!apiKey) {
-      callbacks.onError("Please paste your Gemini API key in the box at the top of the screen first.");
-      return;
-    }
+    this.ready = false;
 
     try {
       this.outputCtx = new AudioContext({ sampleRate: 24000 });
@@ -115,168 +99,130 @@ export class GeminiLiveCameraSession {
       void this.outputCtx.resume().catch(() => undefined);
     }
 
-    const ai = new GoogleGenAI({ apiKey, apiVersion: "v1beta" });
+    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const wsUrl = `${protocol}//${window.location.host}/api/live?language=${encodeURIComponent(languageName)}`;
+    const ws = new WebSocket(wsUrl);
+    this.ws = ws;
 
-    try {
-      const session = await ai.live.connect({
-        model: "gemini-3.8-live",
-        config: {
-          responseModalities: [Modality.AUDIO],
-          speechConfig: {
-            voiceConfig: { prebuiltVoiceConfig: { voiceName: "Zephyr" } },
-          },
-          inputAudioTranscription: {},
-          outputAudioTranscription: {},
-          systemInstruction: buildVisionSystemInstruction(languageName),
-        },
-        callbacks: {
-          onmessage: (message: LiveServerMessage) => {
-            if (this.closed) return;
-            const content = message.serverContent;
-            if (content?.inputTranscription?.text) {
-              callbacks.onInputTranscript(content.inputTranscription.text);
-            }
-            if (content?.outputTranscription?.text) {
-              callbacks.onOutputTranscript(content.outputTranscription.text);
-            }
-            if (content?.interrupted) {
-              this.clearPlaybackQueue();
-            }
-            for (const part of content?.modelTurn?.parts ?? []) {
-              if (part.inlineData?.data) {
-                this.scheduleAudioPlayback(part.inlineData.data);
-              }
-            }
-          },
-          onerror: (err: unknown) => {
-            if (!this.closed) {
-              callbacks.onError(extractErrorMessage(err, "Lost connection to Gemini Live Camera."));
-            }
-          },
-          onclose: () => {
-            if (!this.closed) {
-              this.stop();
-              callbacks.onClose();
-            }
-          },
-        },
-      });
+    const sendVideoFrame = (): void => {
+      if (this.closed || !this.ready || ws.readyState !== WebSocket.OPEN) return;
+      const videoEl = getVideoElement();
+      if (!videoEl) return;
+      const frame = captureCompressedFrame(videoEl, 640, 0.55);
+      if (!frame) return;
+      ws.send(
+        JSON.stringify({
+          type: "video",
+          data: frame.base64,
+          mimeType: frame.mimeType,
+        })
+      );
+    };
 
-      if (this.closed) {
-        try {
-          session.close();
-        } catch {
-          // Ignore close errors
-        }
-        return;
-      }
-
-      this.session = session;
-      callbacks.onReady();
-
-      const sendVideoFrame = (): boolean => {
-        if (this.closed || !this.session) return false;
-        const videoEl = getVideoElement();
-        if (!videoEl) return false;
-        const frame = captureCompressedFrame(videoEl, 640, 0.55);
-        if (!frame) return false;
-        this.session.sendRealtimeInput({
-          video: { data: frame.base64, mimeType: frame.mimeType },
-        });
-        return true;
-      };
-
+    const startMediaCapture = async (): Promise<void> => {
       sendVideoFrame();
-      this.videoTimerId = window.setInterval(() => {
-        sendVideoFrame();
-      }, 1000);
+      this.videoTimerId = window.setInterval(sendVideoFrame, 1000);
 
       try {
-        session.sendClientContent({
-          turns: [
-            {
-              role: "user",
-              parts: [
-                {
-                  text: "Briefly greet me in one short sentence and tell me what is directly in front of the camera right now.",
-                },
-              ],
-            },
-          ],
-          turnComplete: true,
+        if (!navigator.mediaDevices?.getUserMedia) return;
+        const micStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            channelCount: 1,
+            sampleRate: 16000,
+            echoCancellation: true,
+            noiseSuppression: true,
+          },
+          video: false,
         });
-      } catch {
-        // Ignore initial prompt send error if session closes immediately
-      }
-
-      try {
-        if (navigator.mediaDevices?.getUserMedia) {
-          this.micStream = await navigator.mediaDevices.getUserMedia({
-            audio: {
-              channelCount: 1,
-              sampleRate: 16000,
-              echoCancellation: true,
-              noiseSuppression: true,
-            },
-            video: false,
-          });
-          if (this.closed) {
-            this.micStream.getTracks().forEach((t) => t.stop());
-            this.micStream = null;
-            return;
-          }
-
-          try {
-            this.inputCtx = new AudioContext({ sampleRate: 16000 });
-          } catch {
-            this.inputCtx = new AudioContext();
-          }
-          if (this.inputCtx.state === "suspended") {
-            void this.inputCtx.resume().catch(() => undefined);
-          }
-
-          const nativeSampleRate = this.inputCtx.sampleRate || 16000;
-          const source = this.inputCtx.createMediaStreamSource(this.micStream);
-          const processor = this.inputCtx.createScriptProcessor(4096, 1, 1);
-          this.processor = processor;
-          source.connect(processor);
-          processor.connect(this.inputCtx.destination);
-
-          processor.onaudioprocess = (event) => {
-            if (this.closed || !this.session) return;
-            const rawChannel = event.inputBuffer.getChannelData(0);
-            const pcmChannel =
-              nativeSampleRate === 16000
-                ? rawChannel
-                : downsampleFloat32(rawChannel, nativeSampleRate, 16000);
-            const audioBase64 = float32ToPcm16Base64(pcmChannel);
-            this.session.sendRealtimeInput({
-              audio: { data: audioBase64, mimeType: "audio/pcm;rate=16000" },
-            });
-          };
+        if (this.closed || ws.readyState !== WebSocket.OPEN) {
+          micStream.getTracks().forEach((t) => t.stop());
+          return;
         }
+        this.micStream = micStream;
+
+        try {
+          this.inputCtx = new AudioContext({ sampleRate: 16000 });
+        } catch {
+          this.inputCtx = new AudioContext();
+        }
+        if (this.inputCtx.state === "suspended") {
+          void this.inputCtx.resume().catch(() => undefined);
+        }
+
+        const nativeSampleRate = this.inputCtx.sampleRate || 16000;
+        const source = this.inputCtx.createMediaStreamSource(this.micStream);
+        const processor = this.inputCtx.createScriptProcessor(4096, 1, 1);
+        this.processor = processor;
+        source.connect(processor);
+        processor.connect(this.inputCtx.destination);
+
+        processor.onaudioprocess = (event) => {
+          if (this.closed || !this.ready || ws.readyState !== WebSocket.OPEN) return;
+          const rawChannel = event.inputBuffer.getChannelData(0);
+          const pcmChannel =
+            nativeSampleRate === 16000
+              ? rawChannel
+              : downsampleFloat32(rawChannel, nativeSampleRate, 16000);
+          const audioBase64 = float32ToPcm16Base64(pcmChannel);
+          ws.send(JSON.stringify({ type: "audio", data: audioBase64 }));
+        };
       } catch {
         // Microphone unavailable: live video + typed prompts still work
       }
-    } catch (err: unknown) {
+    };
+
+    let reportedError = false;
+
+    ws.onmessage = (event) => {
+      if (this.closed) return;
+      try {
+        const msg = JSON.parse(String(event.data)) as LiveServerPayload;
+        if (msg.type === "ready") {
+          this.ready = true;
+          callbacks.onReady();
+          void startMediaCapture();
+        } else if (msg.type === "audio" && msg.data) {
+          this.scheduleAudioPlayback(msg.data);
+        } else if (msg.type === "inputTranscript" && msg.text) {
+          callbacks.onInputTranscript(msg.text);
+        } else if (msg.type === "outputTranscript" && msg.text) {
+          callbacks.onOutputTranscript(msg.text);
+        } else if (msg.type === "interrupted") {
+          this.clearPlaybackQueue();
+        } else if (msg.type === "error") {
+          reportedError = true;
+          callbacks.onError(msg.message || "Lost connection to Gemini Live Camera.");
+        } else if (msg.type === "close") {
+          this.stop();
+          callbacks.onClose();
+        }
+      } catch {
+        // Ignore malformed server messages
+      }
+    };
+
+    ws.onerror = () => {
+      if (!this.closed && !reportedError) {
+        reportedError = true;
+        this.stop();
+        callbacks.onError("Could not connect to Gemini Live Camera. Please try again.");
+      }
+    };
+
+    ws.onclose = () => {
       if (!this.closed) {
         this.stop();
-        callbacks.onError(
-          extractErrorMessage(
-            err,
-            "Could not connect to Gemini Live Camera. Check your Gemini API key and internet connection."
-          )
-        );
+        if (!reportedError) {
+          callbacks.onClose();
+        }
       }
-    }
+    };
   }
 
   sendTextPrompt(text: string): void {
-    if (this.session && !this.closed && text.trim()) {
-      this.session.sendClientContent({
-        turns: [{ role: "user", parts: [{ text: text.trim() }] }],
-        turnComplete: true,
-      });
+    const trimmed = text.trim();
+    if (this.ws && this.ready && !this.closed && this.ws.readyState === WebSocket.OPEN && trimmed) {
+      this.ws.send(JSON.stringify({ type: "text", text: trimmed }));
     }
   }
 
@@ -322,6 +268,7 @@ export class GeminiLiveCameraSession {
 
   stop(): void {
     this.closed = true;
+    this.ready = false;
     if (this.videoTimerId !== null) {
       window.clearInterval(this.videoTimerId);
       this.videoTimerId = null;
@@ -344,13 +291,16 @@ export class GeminiLiveCameraSession {
       this.outputCtx.close().catch(() => undefined);
       this.outputCtx = null;
     }
-    if (this.session) {
+    if (this.ws) {
+      const ws = this.ws;
+      this.ws = null;
       try {
-        this.session.close();
+        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+          ws.close();
+        }
       } catch {
-        // Ignore session close errors
+        // Ignore socket close errors
       }
-      this.session = null;
     }
   }
 }
